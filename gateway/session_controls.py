@@ -951,6 +951,12 @@ class AuthorityConnection:
                           and staged_key not in self._admitted_staged)
         consumed_staged = list(submission.payload.get('attachments') or ()) if records_staged else []
         self.authority.authorize(self.actor, ref, 'session:submit')
+        # Which login is driving this session. Ownership deliberately collapses every login onto
+        # the machine owner (so Desktop and a browser tab resume the same chats), but a delegated
+        # downstream token must stay scoped to the person who signed in — this records the
+        # verified identity triple, never the token itself.
+        from agent.turn_token import note_login
+        note_login(ref.session_id, self._identity)
         from gateway.session_inbox import continue_if_inbox
         await continue_if_inbox(self, ref)  # a finished inbox run becomes this client's chat, once
         # The interactive WS is the one surface a restart's after-turn wait admits (#139041). The

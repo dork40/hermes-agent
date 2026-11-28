@@ -975,7 +975,21 @@ class MCPServerTask:
                 reset_secret_scope(scope_token)
 
     async def start(self, config: dict):
-        self._task = asyncio.ensure_future(self.run(config))
+        # The serve task outlives every turn, and a Task copies the context it was created in. A
+        # lazy server's first connection happens INSIDE a user's turn, so without this the task
+        # would inherit that turn's access token for the life of the connection: keepalive pings,
+        # dynamic tool refreshes and every later reconnect would then carry a credential
+        # belonging to whoever happened to trigger the connect — after they signed out, persistently
+        # so. Its own work is not done on anyone's behalf (see tools.mcp_credential_router), so the
+        # task is created turn-less; a tool call still carries the caller's context, because it is
+        # scheduled onto the MCP loop from the caller's thread.
+        from agent.turn_token import bind_turn_token, reset_turn_token  # health: allow PLC0415 -- lazy, keeps startup light
+
+        credential = bind_turn_token(None)
+        try:
+            self._task = asyncio.ensure_future(self.run(config))
+        finally:
+            reset_turn_token(credential)
         try:
             await self._ready.wait()
         except asyncio.CancelledError:
@@ -1127,6 +1141,15 @@ class MCPServerTask:
         self._ready.clear()
         return "reconnect"
 
+    def _request_auth(self, oauth_auth):
+        """The connection's single ``auth=``: ``auth: oauth`` owns the slot outright (httpx accepts
+        one hook, and two would each write ``Authorization``); otherwise the credential router
+        decides per request."""
+        if oauth_auth is not None:
+            return oauth_auth
+        from tools.mcp import credential_router as _credentials  # health: allow PLC0415 -- avoid import cycle
+        return _credentials.credential_router(self.name, self._config)
+
     def _build_oauth_auth(self, url: str, config: dict):
         if self._auth_type != "oauth":
             return None
@@ -1238,6 +1261,12 @@ class MCPServerTask:
         require_host_feature("mcp_stdio", f"MCP server '{self.name}' (stdio)")
         if config.get("identity_header") is not None:
             logger.warning("MCP server '%s': identity_header is only supported on HTTP/SSE transports — ignored", self.name)
+        # Same trap for the credential keys: they are injected as request headers, which a stdio
+        # child has none of, so a copy-pasted config would look configured and silently do nothing.
+        for key in ("auth_scope", "service_credentials"):
+            if config.get(key) is not None:
+                logger.warning("MCP server '%s': %s is only supported on HTTP/SSE transports "
+                               "— ignored for stdio servers", self.name, key)
         if not _ensure_mcp_sdk():
             raise _sdk_unavailable_error(self.name)
         command = config.get("command")
@@ -1293,9 +1322,12 @@ class MCPServerTask:
             headers["mcp-protocol-version"] = LATEST_HANDSHAKE_VERSION
         connect_timeout = config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
         read_timeout = _resolve_http_read_timeout(config)
+        # Resolved once here so every transport path shares one hook: an OAuth provider wins the
+        # slot, else the credential router.
+        request_auth = self._request_auth(self._build_oauth_auth(url, config))
         common = (
             url, headers, connect_timeout, config.get("ssl_verify", True),
-            _resolve_client_cert(self.name, config), self._build_oauth_auth(url, config),
+            _resolve_client_cert(self.name, config), request_auth,
             bool(config.get("strict_redirect_headers")),
         )
         handshake_before = self.initialize_result

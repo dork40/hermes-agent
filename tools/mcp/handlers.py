@@ -733,6 +733,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
     op = f"tools/call {tool_name}"
 
     def _handler(args: dict, **kwargs) -> Any:
+        # A user-scoped server must never be called without the asker's own token, and this must be
+        # answered BEFORE the approval prompt: asking a user to authorise a write they cannot run
+        # spends their attention on a call that is then refused. It also must not connect a lazy
+        # server -- ``refusal_for`` reads the ledger without side effects.
+        from tools.mcp.credential_router import policy as _credential_policy  # health: allow PLC0415 -- avoid import cycle
+        refusal = _credential_policy.refusal_for(server_name)
+        if refusal is not None:
+            return tool_error(refusal, error_type="needs_reauth", server=server_name)
         booked: list = []
         error = _trust_gate_check(server_name, tool_name, booked, args)
         if error is not None:
@@ -810,6 +818,13 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
     payload, ``required`` validated before any transport work."""
     def _factory(server_name: str, tool_timeout: float):
         def _handler(args: dict, **kwargs) -> str:
+            # Same credential rule as tools/call: a user-scoped server must not serve a
+            # resources/read or prompts/get on the service account either. It runs BEFORE the
+            # connect below, so a refusal never spawns a lazy server.
+            from tools.mcp.credential_router import policy as _credential_policy  # health: allow PLC0415 -- avoid import cycle
+            refusal = _credential_policy.refusal_for(server_name)
+            if refusal is not None:
+                return tool_error(refusal, error_type="needs_reauth", server=server_name)
             from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
             server = _discovery._get_connected_server_for_call(server_name)
             if not server or not server.session:
